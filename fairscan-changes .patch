@@ -1,0 +1,1034 @@
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 4687cc4..f978b67 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -14,6 +14,11 @@
+     <!-- cameraX 1.6.1 depends on androidx.media3:media3-common which adds ACCESS_NETWORK_STATE -->
+     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove" />
+ 
++    <queries>
++        <package android:name="com.whatsapp" />
++        <package android:name="com.whatsapp.w4b" />
++    </queries>
++
+     <application
+         android:allowBackup="true"
+         android:dataExtractionRules="@xml/data_extraction_rules"
+diff --git a/app/src/main/java/org/fairscan/app/MainActivity.kt b/app/src/main/java/org/fairscan/app/MainActivity.kt
+index 434c636..1452dc7 100644
+--- a/app/src/main/java/org/fairscan/app/MainActivity.kt
++++ b/app/src/main/java/org/fairscan/app/MainActivity.kt
+@@ -17,6 +17,7 @@ package org.fairscan.app
+ import android.Manifest
+ import android.content.ActivityNotFoundException
+ import android.content.ClipData
++import android.content.ClipboardManager
+ import android.content.ContentResolver
+ import android.content.Context
+ import android.content.Intent
+@@ -71,6 +72,7 @@ import org.fairscan.app.ui.screens.export.ExportEvent
+ import org.fairscan.app.ui.screens.export.ExportResult
+ import org.fairscan.app.ui.screens.export.ExportScreenWrapper
+ import org.fairscan.app.ui.screens.export.ExportViewModel
++import org.fairscan.app.ui.screens.export.ShareTarget
+ import org.fairscan.app.ui.screens.settings.OcrLanguagesScreen
+ import org.fairscan.app.ui.screens.settings.SettingsScreen
+ import org.fairscan.app.ui.screens.settings.SettingsUiState
+@@ -226,7 +228,7 @@ class MainActivity : ComponentActivity() {
+                             exportActions = ExportActions(
+                                 prepareExportIfNeeded = exportViewModel::prepareExportIfNeeded,
+                                 setFilename = exportViewModel::setFilename,
+-                                share = { exportViewModel.onShareClicked() },
++                                share = { target -> exportViewModel.onShareClicked(target) },
+                                 save = { exportViewModel.onSaveClicked() },
+                                 open = { item -> openUri(item.uri, item.format.mimeType, logger) },
+                                 cancelPreparationJob = exportViewModel::cancelPreparationJob,
+@@ -387,7 +389,7 @@ class MainActivity : ComponentActivity() {
+                         }
+                     }
+                     is ExportEvent.Share -> {
+-                        share(event.result)
++                        share(event.result, event.target)
+                     }
+                 }
+             }
+@@ -408,10 +410,16 @@ class MainActivity : ComponentActivity() {
+         }
+     }
+ 
+-    private fun share(result: ExportResult) {
++    private fun share(result: ExportResult, target: ShareTarget = ShareTarget.CHOOSER) {
+         if (result.files.isEmpty()) return
+ 
+         val uris = result.files.map(::uriForFile)
++
++        if (target == ShareTarget.CLIPBOARD) {
++            copyToClipboard(result, uris)
++            return
++        }
++
+         val intent = Intent().apply {
+             action = if (uris.size == 1) Intent.ACTION_SEND else Intent.ACTION_SEND_MULTIPLE
+             type = result.format.mimeType
+@@ -424,6 +432,22 @@ class MainActivity : ComponentActivity() {
+                 putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+             }
+         }
++
++        val targetPackage = target.packageName
++        if (targetPackage != null) {
++            // Direct share: WhatsApp opens its own "send to..." screen to pick the contact.
++            intent.setPackage(targetPackage)
++            for (uri in uris) {
++                grantUriPermission(targetPackage, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
++            }
++            try {
++                startActivity(intent)
++            } catch (_: ActivityNotFoundException) {
++                Toast.makeText(this, R.string.app_not_installed, Toast.LENGTH_LONG).show()
++            }
++            return
++        }
++
+         val chooser = Intent.createChooser(intent, getString(R.string.share_document))
+ 
+         val resolveInfos = packageManager.queryIntentActivities(chooser, PackageManager.MATCH_DEFAULT_ONLY)
+@@ -437,6 +461,17 @@ class MainActivity : ComponentActivity() {
+         startActivity(chooser)
+     }
+ 
++    private fun copyToClipboard(result: ExportResult, uris: List<Uri>) {
++        val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
++        val label = result.subject.ifEmpty { getString(R.string.app_name) }
++        val clip = ClipData.newUri(contentResolver, label, uris[0])
++        for (uri in uris.drop(1)) {
++            clip.addItem(contentResolver, ClipData.Item(uri))
++        }
++        clipboard.setPrimaryClip(clip)
++        Toast.makeText(this, R.string.copied_to_clipboard, Toast.LENGTH_SHORT).show()
++    }
++
+     private fun sendActivityResult(result: ExportResult?) {
+         val pdf = result as? ExportResult.Pdf ?: return
+ 
+diff --git a/app/src/main/java/org/fairscan/app/ui/screens/camera/AutoCaptureTrigger.kt b/app/src/main/java/org/fairscan/app/ui/screens/camera/AutoCaptureTrigger.kt
+new file mode 100644
+index 0000000..e3dd08b
+--- /dev/null
++++ b/app/src/main/java/org/fairscan/app/ui/screens/camera/AutoCaptureTrigger.kt
+@@ -0,0 +1,157 @@
++/*
++ * Copyright 2025-2026 The FairScan authors
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the Free
++ * Software Foundation, either version 3 of the License, or (at your option)
++ * any later version.
++ * This program is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
++ * more details.
++ * You should have received a copy of the GNU General Public License along with
++ * this program. If not, see <https://www.gnu.org/licenses/>.
++ */
++package org.fairscan.app.ui.screens.camera
++
++import org.fairscan.imageprocessing.ImageSize
++import org.fairscan.imageprocessing.Quad
++import org.fairscan.imageprocessing.norm
++import kotlin.math.abs
++import kotlin.math.max
++
++/**
++ * Decides when the camera should take a picture by itself.
++ *
++ * It is fed with the (already stabilized) document quad of every live-analysis frame and
++ * answers "capture now?" once a well-framed document has stayed still for [holdMillis].
++ *
++ * To avoid taking the same page twice, the trigger disarms itself after a capture
++ * and only re-arms when the document leaves the frame for [rearmMillis], or moves
++ * away from where it was captured (e.g. the next page is put in place).
++ *
++ * This class has no Android dependency: time is passed in by the caller.
++ */
++class AutoCaptureTrigger(
++    private val holdMillis: Long = 1000L,
++    private val rearmMillis: Long = 600L,
++    private val lostGraceMillis: Long = 300L,
++    /** Minimum share of the frame the document must cover. */
++    private val minAreaRatio: Double = 0.25,
++    /** Margin (share of the frame's longest side) the document must keep from the frame edges. */
++    private val edgeMarginRatio: Double = 0.01,
++    /** Max corner movement (share of the longest side) still considered "holding still". */
++    private val driftRatio: Double = 0.03,
++    /** Corner movement (share of the longest side) after which a new page is assumed. */
++    private val newPageRatio: Double = 0.12,
++) {
++    private var armed = true
++    private var candidate: Quad? = null
++    private var candidateSince = 0L
++    private var lostSince: Long? = null
++    private var anchor: Quad? = null
++    private var lastGoodQuad: Quad? = null
++
++    /** Returns `true` when a picture should be taken right now. */
++    fun update(quad: Quad?, frameSize: ImageSize?, nowMillis: Long): Boolean {
++        if (quad == null || frameSize == null || !isWellFramed(quad, frameSize)) {
++            onNothingUsable(nowMillis)
++            return false
++        }
++        lostSince = null
++        lastGoodQuad = quad
++        val scale = max(frameSize.width, frameSize.height)
++
++        if (!armed) {
++            val anchorQuad = anchor
++            if (anchorQuad != null && maxCornerDistance(anchorQuad, quad) > newPageRatio * scale) {
++                armed = true
++                anchor = null
++            } else {
++                return false
++            }
++        }
++
++        val current = candidate
++        if (current == null || maxCornerDistance(current, quad) > driftRatio * scale) {
++            candidate = quad
++            candidateSince = nowMillis
++            return false
++        }
++
++        if (nowMillis - candidateSince >= holdMillis) {
++            disarm(nowMillis)
++            return true
++        }
++        return false
++    }
++
++    /** Progress of the "hold still" countdown, between 0 and 1. */
++    fun progress(nowMillis: Long): Float {
++        if (!armed || candidate == null) return 0f
++        return ((nowMillis - candidateSince).toFloat() / holdMillis).coerceIn(0f, 1f)
++    }
++
++    /** To call when a picture is taken (automatically or with the capture button). */
++    fun disarm(nowMillis: Long) {
++        armed = false
++        anchor = lastGoodQuad ?: candidate
++        candidate = null
++        lostSince = nowMillis
++    }
++
++    /** Back to the initial state: armed and without any progress. */
++    fun rearm() {
++        armed = true
++        anchor = null
++        candidate = null
++        lostSince = null
++    }
++
++    /** Drops the current countdown but keeps the armed/disarmed state. */
++    fun resetProgress() {
++        candidate = null
++    }
++
++    private fun onNothingUsable(nowMillis: Long) {
++        val since = lostSince ?: nowMillis.also { lostSince = it }
++        val lostFor = nowMillis - since
++        if (lostFor >= lostGraceMillis) {
++            candidate = null
++        }
++        if (!armed && lostFor >= rearmMillis) {
++            rearm()
++        }
++    }
++
++    private fun isWellFramed(quad: Quad, frameSize: ImageSize): Boolean {
++        val frameArea = frameSize.width * frameSize.height
++        if (frameArea <= 0.0) return false
++        if (!quad.isConvex()) return false
++        if (quad.area() / frameArea < minAreaRatio) return false
++        val margin = edgeMarginRatio * max(frameSize.width, frameSize.height)
++        return quad.corners().all { p ->
++            p.x >= margin && p.x <= frameSize.width - margin &&
++                p.y >= margin && p.y <= frameSize.height - margin
++        }
++    }
++}
++
++private fun Quad.corners() = listOf(topLeft, topRight, bottomRight, bottomLeft)
++
++private fun Quad.area(): Double {
++    val pts = corners()
++    var sum = 0.0
++    for (i in pts.indices) {
++        val a = pts[i]
++        val b = pts[(i + 1) % pts.size]
++        sum += a.x * b.y - b.x * a.y
++    }
++    return abs(sum) / 2.0
++}
++
++private fun maxCornerDistance(a: Quad, b: Quad): Double {
++    val ca = a.corners()
++    val cb = b.corners()
++    return ca.indices.maxOf { norm(ca[it], cb[it]) }
++}
+diff --git a/app/src/main/java/org/fairscan/app/ui/screens/camera/CameraScreen.kt b/app/src/main/java/org/fairscan/app/ui/screens/camera/CameraScreen.kt
+index 4857fcf..4a6db18 100644
+--- a/app/src/main/java/org/fairscan/app/ui/screens/camera/CameraScreen.kt
++++ b/app/src/main/java/org/fairscan/app/ui/screens/camera/CameraScreen.kt
+@@ -50,6 +50,7 @@ import androidx.compose.foundation.shape.CircleShape
+ import androidx.compose.foundation.shape.RoundedCornerShape
+ import androidx.compose.material.icons.Icons
+ import androidx.compose.material.icons.filled.AddPhotoAlternate
++import androidx.compose.material.icons.filled.AutoFixHigh
+ import androidx.compose.material.icons.filled.Done
+ import androidx.compose.material.icons.filled.Highlight
+ import androidx.compose.material3.Button
+@@ -80,6 +81,7 @@ import androidx.compose.ui.geometry.Size
+ import androidx.compose.ui.graphics.Color
+ import androidx.compose.ui.graphics.ImageBitmap
+ import androidx.compose.ui.graphics.asImageBitmap
++import androidx.compose.ui.graphics.StrokeCap
+ import androidx.compose.ui.graphics.drawscope.Stroke
+ import androidx.compose.ui.graphics.graphicsLayer
+ import androidx.compose.ui.input.pointer.pointerInput
+@@ -141,6 +143,8 @@ fun CameraScreen(
+     val thumbnailCoords = remember { mutableStateOf(Offset.Zero) }
+     var isDebugMode by remember { mutableStateOf(false) }
+     val isTorchEnabled by cameraViewModel.isTorchEnabled.collectAsStateWithLifecycle()
++    val autoCaptureEnabled by cameraViewModel.autoCaptureEnabled.collectAsStateWithLifecycle()
++    val autoCaptureProgress by cameraViewModel.autoCaptureProgress.collectAsStateWithLifecycle()
+ 
+     val captureController = remember { CameraCaptureController() }
+     DisposableEffect(Unit) {
+@@ -183,7 +187,7 @@ fun CameraScreen(
+     }
+ 
+     LaunchedEffect(Unit) {
+-        cameraViewModel.resetLiveAnalysis()
++        cameraViewModel.onCameraScreenShown()
+     }
+ 
+     DisposableEffect(Unit) {
+@@ -215,6 +219,12 @@ fun CameraScreen(
+             onCapture()
+         }
+     }
++    LaunchedEffect(Unit) {
++        cameraViewModel.autoCaptureEvent.collect {
++            Log.i("FairScan", "Auto-capture triggered")
++            onCapture()
++        }
++    }
+ 
+     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+     CameraScreenScaffold(
+@@ -247,16 +257,21 @@ fun CameraScreen(
+             showDetectionError,
+             isLandscape = isLandscape,
+             isDebugMode,
+-            torchState),
++            torchState,
++            autoCaptureEnabled,
++            autoCaptureProgress),
+         onCapture = onCapture,
+         onFinalizePressed = onFinalizePressed,
+         onDebugModeSwitched = { isDebugMode = !isDebugMode },
+         onTorchSwitched = {
+             cameraViewModel.setTorchEnabled(!isTorchEnabled)
+         },
++        onAutoCaptureSwitched = {
++            cameraViewModel.setAutoCaptureEnabled(!autoCaptureEnabled)
++        },
+         thumbnailCoords = thumbnailCoords,
+         navigation = navigation,
+-        captureController,
++        captureController = captureController,
+         isCameraPermissionGranted = cameraPermission.isGranted,
+         onRequestCameraPermission = { cameraPermission.request() },
+         onImportClicked = onImportClicked,
+@@ -278,6 +293,7 @@ private fun CameraScreenScaffold(
+     isCameraPermissionGranted: Boolean,
+     onRequestCameraPermission: () -> Unit,
+     onImportClicked: () -> Unit,
++    onAutoCaptureSwitched: () -> Unit = {},
+ ) {
+     var focusPoint by remember { mutableStateOf<Offset?>(null) }
+     LaunchedEffect(focusPoint) {
+@@ -323,6 +339,7 @@ private fun CameraScreenScaffold(
+                     focusPoint,
+                     onCapture,
+                     onTorchSwitched,
++                    onAutoCaptureSwitched,
+                     modifier.pointerInput(Unit) {
+                         detectTapGestures { offset ->
+                             focusPoint = offset
+@@ -384,6 +401,7 @@ private fun CameraPreviewBox(
+     focusPoint: Offset?,
+     onCapture: () -> Unit,
+     onTorchSwitched: () -> Unit,
++    onAutoCaptureSwitched: () -> Unit,
+     modifier: Modifier,
+ ) {
+     Box(
+@@ -402,8 +420,23 @@ private fun CameraPreviewBox(
+             onClick = onCapture,
+             modifier = Modifier
+                 .align(Alignment.BottomCenter)
+-                .padding(16.dp)
++                .padding(16.dp),
++            autoProgress = cameraUiState.autoCaptureProgress,
+         )
++        IconButton(
++            onClick = onAutoCaptureSwitched,
++            modifier = Modifier.align(Alignment.BottomEnd)
++        ) {
++            val autoEnabled = cameraUiState.autoCaptureEnabled
++            Icon(
++                imageVector = Icons.Default.AutoFixHigh,
++                contentDescription =
++                    stringResource(
++                        if (autoEnabled) R.string.auto_capture_on else R.string.auto_capture_off
++                    ),
++                tint = if (autoEnabled) Color.White else Color.White.copy(alpha = 0.5f)
++            )
++        }
+         if (cameraUiState.torchState.isAvailable) {
+             IconButton(
+                 onClick = onTorchSwitched,
+@@ -475,7 +508,7 @@ private fun CapturedImage(image: ImageBitmap, thumbnailCoords: MutableState<Offs
+ }
+ 
+ @Composable
+-fun CaptureButton(onClick: () -> Unit, modifier: Modifier) {
++fun CaptureButton(onClick: () -> Unit, modifier: Modifier, autoProgress: Float = 0f) {
+     val color = MaterialTheme.colorScheme.primary
+     Box(
+         modifier = modifier
+@@ -501,6 +534,21 @@ fun CaptureButton(onClick: () -> Unit, modifier: Modifier) {
+                 .size(58.dp)
+                 .background(color = color, shape = CircleShape)
+         )
++        if (autoProgress > 0f) {
++            // Ring that fills up while the document is held steady, right before auto-capture.
++            Canvas(modifier = Modifier.size(80.dp)) {
++                val strokeWidth = 4.dp.toPx()
++                drawArc(
++                    color = Color.White,
++                    startAngle = -90f,
++                    sweepAngle = 360f * autoProgress,
++                    useCenter = false,
++                    topLeft = Offset(strokeWidth / 2, strokeWidth / 2),
++                    size = Size(size.width - strokeWidth, size.height - strokeWidth),
++                    style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
++                )
++            }
++        }
+     }
+ }
+ 
+diff --git a/app/src/main/java/org/fairscan/app/ui/screens/camera/CameraUiState.kt b/app/src/main/java/org/fairscan/app/ui/screens/camera/CameraUiState.kt
+index 2084a04..4baf26e 100644
+--- a/app/src/main/java/org/fairscan/app/ui/screens/camera/CameraUiState.kt
++++ b/app/src/main/java/org/fairscan/app/ui/screens/camera/CameraUiState.kt
+@@ -42,6 +42,8 @@ data class CameraUiState(
+     val isLandscape: Boolean,
+     val isDebugMode: Boolean,
+     val torchState: TorchState,
++    val autoCaptureEnabled: Boolean = false,
++    val autoCaptureProgress: Float = 0f,
+ )
+ 
+ data class TorchState(
+diff --git a/app/src/main/java/org/fairscan/app/ui/screens/camera/CameraViewModel.kt b/app/src/main/java/org/fairscan/app/ui/screens/camera/CameraViewModel.kt
+index 5fb3ed6..ee31e29 100644
+--- a/app/src/main/java/org/fairscan/app/ui/screens/camera/CameraViewModel.kt
++++ b/app/src/main/java/org/fairscan/app/ui/screens/camera/CameraViewModel.kt
+@@ -17,6 +17,7 @@ package org.fairscan.app.ui.screens.camera
+ import android.graphics.Bitmap
+ import android.graphics.Matrix
+ import android.net.Uri
++import android.os.SystemClock
+ import androidx.camera.core.ImageProxy
+ import androidx.lifecycle.ViewModel
+ import androidx.lifecycle.viewModelScope
+@@ -25,10 +26,12 @@ import kotlinx.coroutines.Job
+ import kotlinx.coroutines.ensureActive
+ import kotlinx.coroutines.flow.MutableSharedFlow
+ import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.SharingStarted
+ import kotlinx.coroutines.flow.StateFlow
+ import kotlinx.coroutines.flow.asSharedFlow
+ import kotlinx.coroutines.flow.asStateFlow
+ import kotlinx.coroutines.flow.first
++import kotlinx.coroutines.flow.stateIn
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.withContext
+ import org.fairscan.app.AppContainer
+@@ -37,6 +40,7 @@ import org.fairscan.app.platform.extractDocumentFromBitmap
+ import org.fairscan.imageprocessing.ImageSize
+ import org.fairscan.imageprocessing.Mode
+ import org.fairscan.imageprocessing.OpticalMeasures
++import org.fairscan.imageprocessing.Quad
+ import org.fairscan.imageprocessing.detectDocumentQuad
+ import java.util.concurrent.CancellationException
+ 
+@@ -75,12 +79,53 @@ class CameraViewModel(appContainer: AppContainer): ViewModel() {
+         _volumeKeyEvent.tryEmit(Unit)
+     }
+ 
++    // Auto-capture: take the picture by itself when the document is well framed and steady.
++    private val autoCaptureTrigger = AutoCaptureTrigger()
++
++    val autoCaptureEnabled: StateFlow<Boolean> =
++        settingsRepository.autoCaptureEnabled
++            .stateIn(viewModelScope, SharingStarted.Eagerly, true)
++
++    private val _autoCaptureProgress = MutableStateFlow(0f)
++    val autoCaptureProgress: StateFlow<Float> = _autoCaptureProgress.asStateFlow()
++
++    private val _autoCaptureEvent = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
++    val autoCaptureEvent = _autoCaptureEvent.asSharedFlow()
++
++    fun setAutoCaptureEnabled(enabled: Boolean) {
++        viewModelScope.launch { settingsRepository.setAutoCaptureEnabled(enabled) }
++    }
++
++    private fun updateAutoCapture(quad: Quad?, frameSize: ImageSize) {
++        if (!autoCaptureEnabled.value || _captureState.value !is CaptureState.Idle) {
++            autoCaptureTrigger.resetProgress()
++            _autoCaptureProgress.value = 0f
++            return
++        }
++        val now = SystemClock.elapsedRealtime()
++        val shouldCapture = autoCaptureTrigger.update(quad, frameSize, now)
++        _autoCaptureProgress.value = autoCaptureTrigger.progress(now)
++        if (shouldCapture) {
++            _autoCaptureEvent.tryEmit(Unit)
++        }
++    }
++
++    /** Called each time the camera screen is displayed. */
++    fun onCameraScreenShown() {
++        autoCaptureTrigger.rearm()
++        resetLiveAnalysis()
++    }
++
+     fun resetLiveAnalysis() {
+         quadStabilizer = QuadStabilizer()
++        autoCaptureTrigger.resetProgress()
++        _autoCaptureProgress.value = 0f
+         _liveAnalysisState.value = LiveAnalysisState()
+     }
+ 
+     fun onCapturePressed(frozenImage: Bitmap) {
++        // Whether the capture was manual or automatic, don't re-capture the same page right away.
++        autoCaptureTrigger.disarm(SystemClock.elapsedRealtime())
+         _captureState.value = CaptureState.Capturing(frozenImage)
+         resetLiveAnalysis()
+     }
+@@ -130,6 +175,11 @@ class CameraViewModel(appContainer: AppContainer): ViewModel() {
+                     maskSize = maskSize,
+                     stableQuad = stableQuad,
+                 )
++                val quarterTurns = rotationDegrees / 90
++                val frameSize =
++                    if (quarterTurns % 2 == 1) ImageSize(maskSize.height, maskSize.width)
++                    else maskSize
++                updateAutoCapture(stableQuad, frameSize)
+             }
+ 
+             imageProxy.close()
+diff --git a/app/src/main/java/org/fairscan/app/ui/screens/export/ExportScreen.kt b/app/src/main/java/org/fairscan/app/ui/screens/export/ExportScreen.kt
+index 1fb72e5..dc11325 100644
+--- a/app/src/main/java/org/fairscan/app/ui/screens/export/ExportScreen.kt
++++ b/app/src/main/java/org/fairscan/app/ui/screens/export/ExportScreen.kt
+@@ -67,7 +67,9 @@ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.DisposableEffect
+ import androidx.compose.runtime.LaunchedEffect
+ import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
+ import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.draw.alpha
+@@ -132,9 +134,9 @@ fun ExportScreenWrapper(
+         uiState = uiState,
+         currentDocument = currentDocument,
+         navigation = navigation,
+-        onShare = {
++        onShare = { target ->
+             if (!uiState.isSaving) {
+-                exportActions.share()
++                exportActions.share(target)
+             }
+         },
+         onSave = {
+@@ -154,7 +156,7 @@ fun ExportScreen(
+     uiState: ExportUiState,
+     currentDocument: DocumentUiModel,
+     navigation: Navigation,
+-    onShare: () -> Unit,
++    onShare: (ShareTarget) -> Unit,
+     onSave: () -> Unit,
+     onOpen: (SavedItem) -> Unit,
+     onCloseScan: () -> Unit,
+@@ -372,10 +374,20 @@ private fun FilenameTextField(
+ private fun MainActions(
+     onFilenameChange: (String) -> Unit,
+     uiState: ExportUiState,
+-    onShare: () -> Unit,
++    onShare: (ShareTarget) -> Unit,
+     onSave: () -> Unit,
+     onCloseScan: () -> Unit,
+ ) {
++    var showShareSheet by remember { mutableStateOf(false) }
++    if (showShareSheet) {
++        ShareSheet(
++            onDismiss = { showShareSheet = false },
++            onSelect = { target ->
++                showShareSheet = false
++                onShare(target)
++            },
++        )
++    }
+     Column(
+         verticalArrangement = Arrangement.spacedBy(12.dp)
+     ) {
+@@ -387,7 +399,7 @@ private fun MainActions(
+                 modifier = Modifier.fillMaxWidth()
+             ) {
+                 ExportButton(
+-                    onClick = onShare,
++                    onClick = { showShareSheet = true },
+                     enabled = uiState.result != null,
+                     isPrimary = !uiState.hasSavedOrShared,
+                     icon = Icons.Default.Share,
+diff --git a/app/src/main/java/org/fairscan/app/ui/screens/export/ExportViewModel.kt b/app/src/main/java/org/fairscan/app/ui/screens/export/ExportViewModel.kt
+index f050196..a8dc811 100644
+--- a/app/src/main/java/org/fairscan/app/ui/screens/export/ExportViewModel.kt
++++ b/app/src/main/java/org/fairscan/app/ui/screens/export/ExportViewModel.kt
+@@ -59,9 +59,20 @@ import java.util.concurrent.CancellationException
+ import kotlin.coroutines.resume
+ import kotlin.coroutines.suspendCoroutine
+ 
++/** Where the exported document should be sent. */
++enum class ShareTarget(val packageName: String? = null) {
++    /** Standard Android share sheet (all apps). */
++    CHOOSER,
++    /** Straight to WhatsApp: it then asks which contact or group to send to. */
++    WHATSAPP("com.whatsapp"),
++    WHATSAPP_BUSINESS("com.whatsapp.w4b"),
++    /** Copy the file to the clipboard so it can be pasted into any app. */
++    CLIPBOARD,
++}
++
+ sealed interface ExportEvent {
+     data object RequestSave : ExportEvent
+-    data class Share(val result: ExportResult) : ExportEvent
++    data class Share(val result: ExportResult, val target: ShareTarget = ShareTarget.CHOOSER) : ExportEvent
+ }
+ 
+ class ExportViewModel(container: AppContainer, val imageRepository: ImageRepository): ViewModel() {
+@@ -273,12 +284,12 @@ class ExportViewModel(container: AppContainer, val imageRepository: ImageReposit
+         }
+     }
+ 
+-    fun onShareClicked() {
++    fun onShareClicked(target: ShareTarget = ShareTarget.CHOOSER) {
+         val exportedPages = lastPreparationKey?.pages
+         viewModelScope.launch {
+             try {
+                 val result = applyRenaming()
+-                _events.emit(ExportEvent.Share(result))
++                _events.emit(ExportEvent.Share(result, target))
+                 _uiState.update { it.copy(hasShared = true) }
+                 markExported(exportedPages)
+             } catch (e: Exception) {
+@@ -485,7 +496,7 @@ sealed class ExportResult {
+ data class ExportActions(
+     val prepareExportIfNeeded: () -> Unit,
+     val setFilename: (String) -> Unit,
+-    val share: () -> Unit,
++    val share: (ShareTarget) -> Unit,
+     val save: () -> Unit,
+     val open: (SavedItem) -> Unit,
+     val cancelPreparationJob: () -> Unit,
+diff --git a/app/src/main/java/org/fairscan/app/ui/screens/export/ShareSheet.kt b/app/src/main/java/org/fairscan/app/ui/screens/export/ShareSheet.kt
+new file mode 100644
+index 0000000..cc32d53
+--- /dev/null
++++ b/app/src/main/java/org/fairscan/app/ui/screens/export/ShareSheet.kt
+@@ -0,0 +1,151 @@
++/*
++ * Copyright 2025-2026 The FairScan authors
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the Free
++ * Software Foundation, either version 3 of the License, or (at your option)
++ * any later version.
++ * This program is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
++ * more details.
++ * You should have received a copy of the GNU General Public License along with
++ * this program. If not, see <https://www.gnu.org/licenses/>.
++ */
++package org.fairscan.app.ui.screens.export
++
++import android.content.Context
++import android.content.pm.PackageManager
++import androidx.compose.foundation.Image
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.height
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.material.icons.Icons
++import androidx.compose.material.icons.filled.ContentCopy
++import androidx.compose.material.icons.filled.Share
++import androidx.compose.material3.ExperimentalMaterial3Api
++import androidx.compose.material3.Icon
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.ModalBottomSheet
++import androidx.compose.material3.Text
++import androidx.compose.material3.rememberModalBottomSheetState
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.remember
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.draw.clip
++import androidx.compose.ui.graphics.asImageBitmap
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.res.stringResource
++import androidx.compose.ui.unit.dp
++import androidx.core.graphics.drawable.toBitmap
++import org.fairscan.app.R
++
++/**
++ * "Send via" bottom sheet: WhatsApp (and WhatsApp Business) first, then any other app,
++ * then copy to clipboard. WhatsApp entries only appear if the app is installed and use
++ * the app's own icon, read from the phone.
++ */
++@OptIn(ExperimentalMaterial3Api::class)
++@Composable
++fun ShareSheet(
++    onDismiss: () -> Unit,
++    onSelect: (ShareTarget) -> Unit,
++) {
++    val context = LocalContext.current
++    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
++
++    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
++        Column(
++            modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 24.dp),
++            verticalArrangement = Arrangement.spacedBy(4.dp),
++        ) {
++            Text(
++                text = stringResource(R.string.send_via),
++                style = MaterialTheme.typography.titleMedium,
++                modifier = Modifier.padding(bottom = 8.dp),
++            )
++
++            if (isInstalled(context, ShareTarget.WHATSAPP)) {
++                AppRow(
++                    label = stringResource(R.string.send_whatsapp),
++                    icon = { AppIcon(context, ShareTarget.WHATSAPP) },
++                    onClick = { onSelect(ShareTarget.WHATSAPP) },
++                )
++            }
++            if (isInstalled(context, ShareTarget.WHATSAPP_BUSINESS)) {
++                AppRow(
++                    label = stringResource(R.string.send_whatsapp_business),
++                    icon = { AppIcon(context, ShareTarget.WHATSAPP_BUSINESS) },
++                    onClick = { onSelect(ShareTarget.WHATSAPP_BUSINESS) },
++                )
++            }
++            AppRow(
++                label = stringResource(R.string.send_other_apps),
++                icon = { Icon(Icons.Default.Share, contentDescription = null) },
++                onClick = { onSelect(ShareTarget.CHOOSER) },
++            )
++            AppRow(
++                label = stringResource(R.string.send_copy),
++                icon = { Icon(Icons.Default.ContentCopy, contentDescription = null) },
++                onClick = { onSelect(ShareTarget.CLIPBOARD) },
++            )
++            Spacer(Modifier.height(8.dp))
++        }
++    }
++}
++
++@Composable
++private fun AppRow(
++    label: String,
++    icon: @Composable () -> Unit,
++    onClick: () -> Unit,
++) {
++    Row(
++        verticalAlignment = Alignment.CenterVertically,
++        horizontalArrangement = Arrangement.spacedBy(16.dp),
++        modifier = Modifier
++            .fillMaxWidth()
++            .clip(RoundedCornerShape(12.dp))
++            .clickable(onClick = onClick)
++            .padding(horizontal = 8.dp, vertical = 12.dp),
++    ) {
++        Row(modifier = Modifier.size(40.dp), verticalAlignment = Alignment.CenterVertically) {
++            icon()
++        }
++        Text(text = label, style = MaterialTheme.typography.bodyLarge)
++    }
++}
++
++@Composable
++private fun AppIcon(context: Context, target: ShareTarget) {
++    val bitmap = remember(target) {
++        try {
++            context.packageManager.getApplicationIcon(target.packageName!!)
++                .toBitmap(width = 96, height = 96)
++                .asImageBitmap()
++        } catch (_: Exception) {
++            null
++        }
++    }
++    if (bitmap != null) {
++        Image(bitmap = bitmap, contentDescription = null, modifier = Modifier.size(40.dp))
++    }
++}
++
++private fun isInstalled(context: Context, target: ShareTarget): Boolean {
++    val pkg = target.packageName ?: return false
++    return try {
++        context.packageManager.getPackageInfo(pkg, 0)
++        true
++    } catch (_: PackageManager.NameNotFoundException) {
++        false
++    }
++}
+diff --git a/app/src/main/java/org/fairscan/app/ui/screens/settings/SettingsRepository.kt b/app/src/main/java/org/fairscan/app/ui/screens/settings/SettingsRepository.kt
+index 9758c32..3a6d435 100644
+--- a/app/src/main/java/org/fairscan/app/ui/screens/settings/SettingsRepository.kt
++++ b/app/src/main/java/org/fairscan/app/ui/screens/settings/SettingsRepository.kt
+@@ -18,6 +18,7 @@ import android.content.Context
+ import androidx.core.net.toUri
+ import androidx.datastore.core.DataStore
+ import androidx.datastore.preferences.core.Preferences
++import androidx.datastore.preferences.core.booleanPreferencesKey
+ import androidx.datastore.preferences.core.edit
+ import androidx.datastore.preferences.core.stringPreferencesKey
+ import androidx.documentfile.provider.DocumentFile
+@@ -45,6 +46,15 @@ class SettingsRepository(
+     private val EXPORT_DIR_URI = stringPreferencesKey("export_dir_uri")
+     private val EXPORT_FORMAT = stringPreferencesKey("export_format")
+     private val EXPORT_QUALITY = stringPreferencesKey("export_quality")
++    private val AUTO_CAPTURE = booleanPreferencesKey("auto_capture")
++
++    /** When enabled, the camera takes the picture by itself once the document is steady. */
++    val autoCaptureEnabled: Flow<Boolean> =
++        dataStore.data.map { prefs -> prefs[AUTO_CAPTURE] ?: true }
++
++    suspend fun setAutoCaptureEnabled(enabled: Boolean) {
++        dataStore.edit { prefs -> prefs[AUTO_CAPTURE] = enabled }
++    }
+ 
+     val defaultColorMode: Flow<DefaultColorMode> =
+         dataStore.data.map { prefs ->
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index d393ec7..326e453 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -171,6 +171,13 @@
+     <string name="share">Share</string>
+     <!-- Export screen: text passed to the Android system when sharing a file -->
+     <string name="share_document">Share document</string>
++    <string name="send_via">Send via</string>
++    <string name="send_whatsapp">WhatsApp</string>
++    <string name="send_whatsapp_business">WhatsApp Business</string>
++    <string name="send_other_apps">Other apps</string>
++    <string name="send_copy">Copy</string>
++    <string name="copied_to_clipboard">Copied. Paste it in any app</string>
++    <string name="app_not_installed">This app is not installed</string>
+     <!-- Export screen -->
+     <string name="storage_permission_denied">Cannot save file: permission was denied</string>
+     <!-- About screen -->
+@@ -183,6 +190,8 @@
+     <string name="text_recognition_enabled">Text recognition: enabled</string>
+     <!-- Camera screen -->
+     <string name="turn_off_torch">Turn off torch</string>
++    <string name="auto_capture_on">Auto-capture is on. Tap to turn it off</string>
++    <string name="auto_capture_off">Auto-capture is off. Tap to turn it on</string>
+     <!-- Camera screen -->
+     <string name="turn_on_torch">Turn on torch</string>
+     <!-- Export screen -->
+diff --git a/app/src/test/java/org/fairscan/app/ui/screens/camera/AutoCaptureTriggerTest.kt b/app/src/test/java/org/fairscan/app/ui/screens/camera/AutoCaptureTriggerTest.kt
+new file mode 100644
+index 0000000..203e0cc
+--- /dev/null
++++ b/app/src/test/java/org/fairscan/app/ui/screens/camera/AutoCaptureTriggerTest.kt
+@@ -0,0 +1,157 @@
++/*
++ * Copyright 2025-2026 The FairScan authors
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the Free
++ * Software Foundation, either version 3 of the License, or (at your option)
++ * any later version.
++ * This program is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
++ * more details.
++ * You should have received a copy of the GNU General Public License along with
++ * this program. If not, see <https://www.gnu.org/licenses/>.
++ */
++package org.fairscan.app.ui.screens.camera
++
++import org.assertj.core.api.Assertions.assertThat
++import org.fairscan.imageprocessing.ImageSize
++import org.fairscan.imageprocessing.Point
++import org.fairscan.imageprocessing.Quad
++import org.junit.Test
++
++class AutoCaptureTriggerTest {
++
++    private val frame = ImageSize(640.0, 480.0)
++
++    private fun quad(left: Int, top: Int, right: Int, bottom: Int) = Quad(
++        Point(left, top), Point(right, top), Point(right, bottom), Point(left, bottom)
++    )
++
++    private val page = quad(100, 60, 540, 420)
++
++    /** Feeds the same quad every 100 ms from t=0 to t=[untilMillis] and returns the fire times. */
++    private fun feed(
++        trigger: AutoCaptureTrigger,
++        q: Quad?,
++        fromMillis: Long,
++        untilMillis: Long,
++    ): List<Long> {
++        val fired = mutableListOf<Long>()
++        var t = fromMillis
++        while (t <= untilMillis) {
++            if (trigger.update(q, frame, t)) fired.add(t)
++            t += 100
++        }
++        return fired
++    }
++
++    @Test
++    fun fires_once_after_hold_time() {
++        val trigger = AutoCaptureTrigger(holdMillis = 1000)
++        val fired = feed(trigger, page, 0, 3000)
++        assertThat(fired).containsExactly(1000L)
++    }
++
++    @Test
++    fun does_not_fire_before_hold_time() {
++        val trigger = AutoCaptureTrigger(holdMillis = 1000)
++        assertThat(feed(trigger, page, 0, 900)).isEmpty()
++    }
++
++    @Test
++    fun does_not_fire_without_document() {
++        val trigger = AutoCaptureTrigger()
++        assertThat(feed(trigger, null, 0, 5000)).isEmpty()
++    }
++
++    @Test
++    fun does_not_fire_when_document_is_too_small() {
++        val trigger = AutoCaptureTrigger()
++        assertThat(feed(trigger, quad(250, 180, 390, 300), 0, 5000)).isEmpty()
++    }
++
++    @Test
++    fun does_not_fire_when_document_is_cut_by_frame_edge() {
++        val trigger = AutoCaptureTrigger()
++        assertThat(feed(trigger, quad(0, 0, 600, 440), 0, 5000)).isEmpty()
++    }
++
++    @Test
++    fun movement_restarts_countdown() {
++        val trigger = AutoCaptureTrigger(holdMillis = 1000)
++        assertThat(feed(trigger, page, 0, 800)).isEmpty()
++        val moved = quad(130, 80, 570, 440)
++        assertThat(feed(trigger, moved, 900, 1800)).isEmpty()
++        assertThat(feed(trigger, moved, 1900, 2000)).containsExactly(1900L)
++    }
++
++    @Test
++    fun small_jitter_does_not_restart_countdown() {
++        val trigger = AutoCaptureTrigger(holdMillis = 1000)
++        feed(trigger, page, 0, 500)
++        val jitter = quad(102, 61, 541, 421)
++        assertThat(feed(trigger, jitter, 600, 1100)).containsExactly(1000L)
++    }
++
++    @Test
++    fun short_detection_gap_keeps_countdown() {
++        val trigger = AutoCaptureTrigger(holdMillis = 1000, lostGraceMillis = 300)
++        feed(trigger, page, 0, 500)
++        feed(trigger, null, 600, 700) // 2 frames lost, below grace period
++        assertThat(feed(trigger, page, 800, 1100)).containsExactly(1000L)
++    }
++
++    @Test
++    fun does_not_capture_same_page_twice() {
++        val trigger = AutoCaptureTrigger(holdMillis = 1000)
++        val fired = feed(trigger, page, 0, 10_000)
++        assertThat(fired).hasSize(1)
++    }
++
++    @Test
++    fun rearms_when_document_disappears_then_comes_back() {
++        val trigger = AutoCaptureTrigger(holdMillis = 1000, rearmMillis = 600)
++        assertThat(feed(trigger, page, 0, 1000)).containsExactly(1000L)
++        feed(trigger, null, 1100, 1800) // page removed for 700 ms
++        val fired = feed(trigger, page, 1900, 3500)
++        assertThat(fired).containsExactly(2900L)
++    }
++
++    @Test
++    fun rearms_when_new_page_is_clearly_elsewhere() {
++        val trigger = AutoCaptureTrigger(holdMillis = 1000)
++        assertThat(feed(trigger, page, 0, 1000)).containsExactly(1000L)
++        val elsewhere = quad(160, 110, 600, 450)
++        val fired = feed(trigger, elsewhere, 1100, 3000)
++        assertThat(fired).hasSize(1)
++    }
++
++    @Test
++    fun manual_capture_prevents_immediate_auto_capture_of_same_page() {
++        val trigger = AutoCaptureTrigger(holdMillis = 1000)
++        feed(trigger, page, 0, 500)
++        trigger.disarm(500)
++        trigger.resetProgress()
++        assertThat(feed(trigger, page, 600, 5000)).isEmpty()
++    }
++
++    @Test
++    fun rearm_restores_normal_behavior() {
++        val trigger = AutoCaptureTrigger(holdMillis = 1000)
++        feed(trigger, page, 0, 500)
++        trigger.disarm(500)
++        trigger.rearm()
++        assertThat(feed(trigger, page, 600, 2000)).hasSize(1)
++    }
++
++    @Test
++    fun progress_grows_during_hold_and_resets_after_capture() {
++        val trigger = AutoCaptureTrigger(holdMillis = 1000)
++        trigger.update(page, frame, 0)
++        trigger.update(page, frame, 500)
++        assertThat(trigger.progress(500)).isBetween(0.45f, 0.55f)
++        assertThat(trigger.update(page, frame, 1000)).isTrue()
++        assertThat(trigger.progress(1000)).isEqualTo(0f)
++    }
++}
