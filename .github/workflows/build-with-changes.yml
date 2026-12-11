@@ -5,6 +5,7 @@ name: Build APK with auto-capture and WhatsApp send
 
 on:
   workflow_dispatch:
+  push:
 
 jobs:
   build:
